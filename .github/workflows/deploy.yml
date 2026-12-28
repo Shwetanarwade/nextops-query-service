@@ -1,0 +1,45 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC login to AWS, no stored access keys
+
+concurrency: deploy
+
+defaults:
+  run:
+    shell: bash # turns on pipefail
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Build and push the image
+        run: |
+          REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com
+          # ECR tags cannot be reused, so the run number is part of the tag
+          IMAGE=$REGISTRY/nextops-dev/query-service:${GITHUB_SHA::7}-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          # --provenance=false: one ECR entry per build, so "keep last N" counts correctly
+          docker build --provenance=false -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Deploy
+        run: |
+          aws eks update-kubeconfig --name nextops-dev
+          kubectl config set-context --current --namespace nextops
+          sed "s|IMAGE$|$IMAGE|" k8s/app.yaml | kubectl apply -f -
+          kubectl rollout status deployment/query-service --timeout=180s
